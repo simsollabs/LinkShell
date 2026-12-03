@@ -1,0 +1,72 @@
+[package]
+name = "linkshell"
+version = "0.1.0"
+description = "SSH, tunnel, SFTP, RDP, VNC, serial and WSL session manager"
+authors = ["simsollabs"]
+edition = "2021"
+rust-version = "1.88"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = ["s3"]
+# If the S3 code fails to compile, build with: cargo build --no-default-features
+s3 = ["dep:aws-sdk-s3"]
+
+[dependencies]
+# "unstable" enables child webviews (window.add_child), used for in-app web tabs
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"] }
+futures-util = "0.3"
+# SSH. Pinned to 0.61: the Handler API changed again in 0.63.
+russh = "0.63"
+# SFTP subsystem over a russh channel; FTP/FTPS (TLS through the OS library); S3.
+russh-sftp = "2"
+suppaftp = { version = "6", features = ["async-native-tls"] }
+# suppaftp reads/writes with futures-io traits; this adapts them to tokio
+tokio-util = { version = "0.7", features = ["compat"] }
+aws-sdk-s3 = { version = "1", optional = true }
+# Embedded RDP client (IronRDP). Versions are a matching set; do not bump one alone.
+ironrdp-connector = "0.12"
+ironrdp-session = "0.13"
+ironrdp-tokio = { version = "0.12", features = ["reqwest-native-tls"] }
+ironrdp-tls = { version = "0.3", features = ["native-tls"] }
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-graphics = "0.11"
+# clipboard, sound and shared-folder channels
+ironrdp-cliprdr = "0.9"
+ironrdp-rdpsnd = "0.11"
+ironrdp-rdpdr = "0.9"
+ironrdp-rdpdr-native = "0.9"
+ironrdp-core = "0.3"
+ironrdp-svc = "0.10"
+arboard = { version = "3", default-features = false }
+# mRemoteNG password decryption
+pbkdf2 = "0.12"
+sha1 = "0.10"
+md-5 = "0.10"
+cbc = { version = "0.1", features = ["alloc"] }
+portable-pty = "0.9"
+serialport = "4"
+tokio-tungstenite = "0.24"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+regex = "1"
+chrono = "0.4"
+dirs = "5"
+open = "5"
+
+# Small binary: this is the whole point of leaving Electron.
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 16
+panic = "abort"
+strip = true

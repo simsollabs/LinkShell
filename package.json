@@ -1,0 +1,21 @@
+{
+  "name": "linkshell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "All-in-one SSH, tunnel, SFTP, RDP, VNC, serial and WSL session manager",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "dev": "node scripts/vendor.mjs && tauri dev",
+    "build": "node scripts/vendor.mjs && tauri build",
+    "icons": "tauri icon src-tauri/icons/icon.png"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@novnc/novnc": "^1.5.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-search": "^0.15.0",
+    "@xterm/addon-serialize": "^0.13.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0"
+  }
+}

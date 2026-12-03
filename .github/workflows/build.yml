@@ -85,9 +85,15 @@ jobs:
             libssl-dev \
             libgtk-3-dev \
             libxdo-dev \
+            libudev-dev \
             build-essential \
             pkg-config \
             rpm
+
+      - name: Verify Linux dependencies
+        run: |
+          pkg-config --modversion libudev
+          pkg-config --modversion webkit2gtk-4.1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

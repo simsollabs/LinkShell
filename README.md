@@ -2,6 +2,8 @@
 
 SSH, tunnels, SFTP, FTP, S3, RDP, VNC, serial, Telnet, WSL and web sessions in one color-coded connection manager for Windows and Linux.
 
+[Release notes](RELEASE_NOTES.md)
+
 ## Build
 
 Needs Node 18+, Rust 1.88+, and on Linux the Tauri system packages

@@ -4,13 +4,58 @@ use crate::state::*;
 use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region},
     error::DisplayErrorContext,
-    primitives::ByteStream,
+    primitives::{ByteStream, Length, SdkBody},
+    types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart},
     Client,
 };
 use serde_json::{json, Value};
+use http_body_util::BodyExt;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tokio::io::AsyncWriteExt;
 
 fn ae<E: std::error::Error>(e: E) -> String { DisplayErrorContext(&e).to_string() }
+
+// S3 accepts at most 10,000 parts. Read each range directly from disk, even for very large parts.
+fn part_size(size: u64) -> u64 { (8 * 1024 * 1024).max(size.div_ceil(10_000)) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s3_part_length_and_retry_progress() {
+        let size = 5u64 << 40;
+        assert!(size.div_ceil(part_size(size)) <= 10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        tokio::fs::write(&path, b"firstsecond").await.unwrap();
+        let sent = Arc::new(AtomicU64::new(5));
+        let body = upload_body(path.to_str().unwrap(), 5, 6, sent.clone()).await.unwrap();
+        assert_eq!(body.size_hint(), (6, Some(6)));
+        let body = body.into_inner();
+        let retry = body.try_clone().unwrap();
+        for request in [ByteStream::new(body), ByteStream::new(retry)] {
+            assert_eq!(&request.collect().await.unwrap().into_bytes()[..], b"second");
+            assert_eq!(sent.load(Ordering::Relaxed), 11);
+        }
+    }
+}
+
+async fn upload_body(path: &str, offset: u64, len: u64, sent: Arc<AtomicU64>) -> Result<ByteStream, String> {
+    let stream = ByteStream::read_from().path(path).offset(offset).length(Length::Exact(len))
+        .buffer_size(256 * 1024).build().await.map_err(|e| e.to_string())?;
+    Ok(stream.map(move |body| {
+        let sent = sent.clone();
+        let mut position = offset;
+        SdkBody::from_body_1_x(body.inspect_frame(move |frame| {
+            if let Some(data) = frame.data_ref() {
+                position += data.len() as u64;
+                // Replaying a request must not count its bytes twice.
+                sent.fetch_max(position, Ordering::Relaxed);
+            }
+        }))
+    }))
+}
 
 pub struct S3 {
     client: Client,
@@ -82,10 +127,42 @@ impl S3 {
         f.flush().await.map_err(|e| e.to_string())
     }
 
-    pub async fn put(&self, local: &str, remote: &str) -> Result<(), String> {
+    pub async fn put(&self, local: &str, remote: &str, size: u64, sent: Arc<AtomicU64>) -> Result<(), String> {
         let (bucket, key) = self.loc(remote);
-        let body = ByteStream::from_path(local).await.map_err(|e| e.to_string())?;
-        self.client.put_object().bucket(bucket).key(key).body(body).send().await.map(|_| ()).map_err(ae)
+        let part_size = part_size(size);
+        if size <= part_size {
+            let body = upload_body(local, 0, size, sent).await?;
+            return self.client.put_object().bucket(bucket).key(key).content_length(size as i64)
+                .body(body).send().await.map(|_| ()).map_err(ae);
+        }
+        let upload = self.client.create_multipart_upload().bucket(&bucket).key(&key)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32).send().await.map_err(ae)?;
+        let id = upload.upload_id().ok_or("S3 returned no multipart upload ID")?;
+        let result = async {
+            let mut parts = Vec::new();
+            let mut offset = 0;
+            while offset < size {
+                let len = part_size.min(size - offset);
+                let number = parts.len() as i32 + 1;
+                let body = upload_body(local, offset, len, sent.clone()).await?;
+                let part = self.client.upload_part().bucket(&bucket).key(&key).upload_id(id)
+                    .part_number(number).checksum_algorithm(ChecksumAlgorithm::Crc32)
+                    .content_length(len as i64).body(body).send().await.map_err(ae)?;
+                let etag = part.e_tag().ok_or("S3 returned no part ETag")?;
+                parts.push(CompletedPart::builder().part_number(number).e_tag(etag)
+                    .set_checksum_crc32(part.checksum_crc32.clone()).build());
+                offset += len;
+            }
+            self.client.complete_multipart_upload().bucket(&bucket).key(&key).upload_id(id)
+                .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
+                .send().await.map(|_| ()).map_err(ae)
+        }.await;
+        if let Err(e) = result {
+            self.client.abort_multipart_upload().bucket(&bucket).key(&key).upload_id(id).send().await
+                .map_err(|cleanup| format!("{e}. Could not abort the multipart upload: {}", ae(cleanup)))?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub async fn mkdir(&self, d: &str) -> Result<(), String> {

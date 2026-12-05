@@ -53,7 +53,7 @@ fn main() {
             misc::ext_open, misc::vnc_open, misc::vnc_close,
             // tunnels, remote files, imports, key generator
             tunnel::tunnel_start, tunnel::tunnel_stop, tunnel::tunnel_running, tunnel::ssh_web_tunnel,
-            files::files_open, files::files_list, files::files_get, files::files_put,
+            files::files_open, files::files_list, files::files_get, files::files_pick, files::files_put,
             files::files_mkdir, files::files_rm, files::files_mv, files::files_edit,
             web::web_create, downloads::dl_get, downloads::dl_set, downloads::dl_open, web::web_bounds, web::web_nav, web::web_url, web::web_close,
             web::web_via_session, web::web_via_connection, web::web_via_release,

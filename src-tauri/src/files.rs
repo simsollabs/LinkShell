@@ -3,15 +3,29 @@
 use crate::{ssh::Conn, state::*};
 use russh_sftp::client::SftpSession;
 use serde_json::{json, Value};
-use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc, time::{Duration, SystemTime}};
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, SystemTime}};
 use suppaftp::AsyncNativeTlsFtpStream as Ftp;
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 fn es<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 fn out(r: Result<Value, String>) -> Value { r.unwrap_or_else(|e| json!({ "error": e })) }
+
+async fn copy_upload(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    sent: &AtomicU64,
+) -> Result<(), String> {
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buffer).await.map_err(es)?;
+        if n == 0 { return Ok(()); }
+        writer.write_all(&buffer[..n]).await.map_err(es)?;
+        sent.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
 
 pub enum Be {
     Sftp(SftpSession),
@@ -72,6 +86,7 @@ impl FileOps {
                 f = f.into_secure(suppaftp::AsyncNativeTlsConnector::from(tls), &host).await.map_err(es)?;
             }
             f.login(user.as_str(), pass.as_str()).await.map_err(es)?;
+            f.transfer_type(suppaftp::types::FileType::Binary).await.map_err(es)?;
             Ok::<_, String>(f)
         };
         let f = tokio::time::timeout(Duration::from_secs(20), run).await.map_err(|_| format!("Timed out while connecting to {host}"))??;
@@ -168,21 +183,36 @@ impl FileOps {
         }
     }
 
-    pub async fn put(&self, local: &str, remote: &str) -> Result<(), String> {
+    async fn put(&self, local: &str, remote: &str, sent: Arc<AtomicU64>) -> Result<(), String> {
+        let mut input = tokio::fs::File::open(local).await.map_err(es)?;
         match &self.be {
             Be::Sftp(sf) => {
-                let mut i = tokio::fs::File::open(local).await.map_err(es)?;
                 let mut w = sf.create(remote).await.map_err(es)?;
-                tokio::io::copy(&mut i, &mut w).await.map_err(es)?;
+                copy_upload(&mut input, &mut w, &sent).await?;
                 w.shutdown().await.map_err(es)
             }
             Be::Ftp(f) => {
-                let mut i = tokio::fs::File::open(local).await.map_err(es)?.compat();
-                f.lock().await.put_file(remote, &mut i).await.map(|_| ()).map_err(es)
+                let mut ftp = f.lock().await;
+                let mut w = ftp.put_with_stream(remote).await.map_err(es)?.compat_write();
+                let copied = copy_upload(&mut input, &mut w, &sent).await;
+                let finished = ftp.finalize_put_stream(w.into_inner()).await.map_err(es);
+                copied.and(finished)
             }
             #[cfg(feature = "s3")]
-            Be::S3(x) => x.put(local, remote).await,
-            Be::Local => tokio::fs::copy(local, remote).await.map(|_| ()).map_err(es),
+            Be::S3(x) => x.put(local, remote, input.metadata().await.map_err(es)?.len(), sent).await,
+            Be::Local => {
+                // Stage beside the destination so a failed copy cannot truncate an existing file.
+                let dir = Path::new(remote).parent().ok_or("Missing destination folder")?.to_owned();
+                let temp = blocking(move || tempfile::NamedTempFile::new_in(dir)).await?.map_err(es)?;
+                let (file, path) = temp.into_parts();
+                let mut w = tokio::fs::File::from_std(file);
+                copy_upload(&mut input, &mut w, &sent).await?;
+                w.flush().await.map_err(es)?;
+                w.set_permissions(input.metadata().await.map_err(es)?.permissions()).await.map_err(es)?;
+                drop(w);
+                let dest = remote.to_owned();
+                blocking(move || path.persist(dest)).await?.map_err(es)
+            }
         }
     }
 
@@ -308,25 +338,47 @@ pub async fn files_get(app: AppHandle, st: State<'_, AppState>, id: String, remo
 }
 
 #[tauri::command]
-pub async fn files_put(app: AppHandle, st: State<'_, AppState>, id: String, dir: String, paths: Option<Vec<String>>) -> Result<Value, String> {
+pub async fn files_pick(window: tauri::Window) -> Result<Vec<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window.dialog().file().set_parent(&window).pick_files(move |paths| { let _ = tx.send(paths); });
+    rx.await.map_err(es)?.unwrap_or_default().into_iter()
+        .map(|p| p.into_path().map(|p| p.to_string_lossy().into_owned()).map_err(es)).collect()
+}
+
+#[tauri::command]
+pub async fn files_put(st: State<'_, AppState>, id: String, dir: String, paths: Vec<String>, on_progress: tauri::ipc::Channel<Value>) -> Result<Value, String> {
     Ok(out(async {
         let ops = get_ops(&st, &id).await?;
-        let paths = match paths {
-            Some(p) => p,
-            None => {
-                let app2 = app.clone();
-                let picked = blocking(move || app2.dialog().file().blocking_pick_files()).await?;
-                let Some(list) = picked else { return Ok(json!({ "canceled": true })) };
-                list.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect()
+        let mut files = Vec::new();
+        for path in paths {
+            let md = tokio::fs::metadata(&path).await.map_err(|e| format!("{path}: {e}"))?;
+            if md.is_file() { files.push((path, md.len())); }
+        }
+        let count = files.len();
+        if count == 0 { return Err("Select one or more files to upload.".into()); }
+        for (index, (path, size)) in files.into_iter().enumerate() {
+            let name = Path::new(&path).file_name().ok_or("Missing file name")?.to_string_lossy();
+            let remote = ops.join(&dir, &name);
+            let sent = Arc::new(AtomicU64::new(0));
+            let report = |bytes| {
+                let _ = on_progress.send(json!({ "name": name, "number": index + 1, "count": count, "bytes": bytes, "size": size }));
+            };
+            report(0);
+            let transfer = ops.put(&path, &remote, sent.clone());
+            tokio::pin!(transfer);
+            let mut last = 0;
+            loop {
+                tokio::select! {
+                    result = &mut transfer => {
+                        result.map_err(|e| format!("{name}: {e}"))?;
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                        let bytes = sent.load(Ordering::Relaxed);
+                        if bytes != last { report(bytes); last = bytes; }
+                    }
+                }
             }
-        };
-        let mut count = 0;
-        for f in paths {
-            let p = Path::new(&f);
-            if p.is_dir() { continue; }
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ops.put(&f, &ops.join(&dir, &name)).await?;
-            count += 1;
         }
         Ok(json!({ "count": count }))
     }.await))
@@ -398,7 +450,7 @@ pub async fn files_edit(app: AppHandle, st: State<'_, AppState>, id: String, rem
                 last = m;
                 let state = app2.state::<AppState>();
                 let res = match get_ops(&state, &sid).await {
-                    Ok(o) => o.put(&local2.to_string_lossy(), &remote2).await,
+                    Ok(o) => o.put(&local2.to_string_lossy(), &remote2, Arc::default()).await,
                     Err(e) => Err(e),
                 };
                 let mut payload = json!({ "id": sid, "name": name2, "remote": remote2 });
@@ -410,4 +462,62 @@ pub async fn files_edit(app: AppHandle, st: State<'_, AppState>, id: String, rem
         open_with(&app, &editor, &local);
         Ok(json!({ "local": local_s }))
     }.await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncSeekExt;
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Pipe;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Pipe;
+
+    #[tokio::test]
+    #[ignore = "set SFTP_SERVER to OpenSSH's sftp-server executable and allow 9 GiB of temporary disk space"]
+    async fn large_sftp_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        let boundary = 1u64 << 32;
+        let mut input = tokio::fs::File::create(&path).await.unwrap();
+        input.write_all(b"start").await.unwrap();
+        input.seek(std::io::SeekFrom::Start(boundary - 2)).await.unwrap();
+        input.write_all(b"end!").await.unwrap();
+        input.flush().await.unwrap();
+        drop(input);
+
+        let mut server = Command::new(std::env::var_os("SFTP_SERVER").unwrap())
+            .current_dir(dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let reader = std::fs::File::from(Pipe::from(server.stdout.take().unwrap()));
+        let writer = std::fs::File::from(Pipe::from(server.stdin.take().unwrap()));
+        let stream = tokio::io::join(tokio::fs::File::from_std(reader), tokio::fs::File::from_std(writer));
+        let sf = SftpSession::new(stream).await.unwrap();
+        let ops = FileOps { be: Be::Sftp(sf), conn: None, owns: false };
+        let sent = Arc::new(AtomicU64::new(0));
+        let transfer = ops.put(path.to_str().unwrap(), "uploaded", sent.clone());
+        tokio::pin!(transfer);
+        let mut saw_progress = false;
+        loop {
+            tokio::select! {
+                result = &mut transfer => { result.unwrap(); break; }
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    saw_progress |= (1..boundary).contains(&sent.load(Ordering::Relaxed));
+                }
+            }
+        }
+        assert!(saw_progress);
+        assert_eq!(sent.load(Ordering::Relaxed), boundary + 2);
+        let mut dest = tokio::fs::File::open(dir.path().join("uploaded")).await.unwrap();
+        assert_eq!(dest.metadata().await.unwrap().len(), boundary + 2);
+        let mut head = [0; 5];
+        dest.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"start");
+        dest.seek(std::io::SeekFrom::Start(boundary - 2)).await.unwrap();
+        let mut tail = [0; 4];
+        dest.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"end!");
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
 }

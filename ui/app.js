@@ -776,6 +776,14 @@ function saveAsConnection(c, extra = {}) {
 }
 function tabMenu(e, t) {
   const items = [];
+  if (t.term) {
+    items.push({ label: 'Refresh', icon: 'refresh', fn: () => { fit(t); t.term.refresh(0, t.term.rows - 1); } });
+    items.push({ label: 'Clear', icon: 'trash', fn: () => { saveHist(t); t.term.clear(); } });
+  } else if (t.kind === 'files' && t.browser && t.state === 'live') {
+    items.push({ label: 'Refresh', icon: 'refresh', fn: () => t.browser.load(t.browser.dir) });
+  } else if (t.kind === 'web') {
+    items.push({ label: 'Refresh', icon: 'refresh', fn: () => t.webAction('reload') });
+  }
   const login = usedLogin(t), saved = t.conn && data.connections.includes(t.conn);
   if (login && !(saved && t.conn.password === login.password))
     items.push({ label: saved ? `Save login for ${t.conn.name}` : 'Save as a connection, with this login…', icon: 'key', fn: () => saveLogin(t) });
@@ -848,6 +856,8 @@ function addTab(t) {
   tabs.push(t); $('#stage').append(t.el); activate(t);
 }
 function closeTab(t) {
+  t.browser?.disable('Folder closed.');
+  t.sideBrowser?.disable('Folder closed.');
   if (t.sid) hub.close(t.sid);
   try { t.rfb?.disconnect(); } catch {}
   if (t.vid) hub.vncClose(t.vid);
@@ -870,7 +880,7 @@ function markDead(t, note) {
   saveHist(t);
   if (t.term && note) t.term.write(`\r\n\x1b[33m[${note}]\x1b[0m\r\n`);
   if (t.kind === 'files') t.browser?.disable('The connection closed. Use Reconnect to open it again.');
-  if (t.sideBrowser) { t.sideBrowser = null; if (t === active && panelName === 'files') renderFiles(); }
+  if (t.sideBrowser) { t.sideBrowser.disable('The connection closed.'); t.sideBrowser = null; if (t === active && panelName === 'files') renderFiles(); }
   renderTabs(); updateActions();
 }
 
@@ -1469,16 +1479,51 @@ function fileBrowser(sid, { compact = false, term = null } = {}) {
       if (on) followTerm(term, true);
     } }, ico('link', 16)) : null;
   const status = compact ? null : h('div', { class: 'fb-status' });
+  const uploads = h('div', { class: 'fb-uploads', 'aria-label': 'Uploads' });
+  let uploadQueue = Promise.resolve(), picking = false;
   const el = h('div', { class: 'fb ' + (compact ? 'compact' : 'full') },
     compact ? h('div', { class: 'fb-bar' }, pathIn) : h('div', { class: 'fb-bar' }, ...nav, pathIn, ...acts),
     compact ? h('div', { class: 'fb-tools' }, ...nav, follow, h('span', { class: 'grow' }), ...acts) : null,
     compact ? null : h('div', { class: 'fb-row fb-head' }, h('span', {}, 'Name'), h('span', {}, 'Size'), h('span', {}, 'Modified')),
-    list, status);
+    list, uploads, status);
 
   async function upload(paths) {
-    toast('Uploading…');
-    const r = await hub.filesPut(sid, b.dir, paths);
-    if (ok(r)) { toast(`Uploaded ${r.count} file${r.count === 1 ? '' : 's'}`); b.load(b.dir); }
+    if (dead) return;
+    const dir = b.dir;
+    if (!dir || el.classList.contains('busy')) return toast('Wait for the folder to finish opening.');
+    if (!paths) {
+      if (picking) return;
+      picking = true;
+      try { paths = await hub.filesPick(); }
+      catch (err) { return toast(String(err), true); }
+      finally { picking = false; }
+    }
+    if (dead || !paths?.length) return;
+    const filename = paths[0].split(/[\\/]/).pop();
+    const label = h('span', { class: 'fb-upload-name' }, filename);
+    const detail = h('small', {}, 'Queued');
+    const bar = h('progress', { max: 100, 'aria-label': 'Upload progress' });
+    const row = h('div', { class: 'fb-upload', title: dir }, label, bar, detail);
+    uploads.append(row);
+    uploadQueue = uploadQueue.then(async () => {
+      if (dead) { row.remove(); return; }
+      detail.textContent = 'Preparing upload…';
+      try {
+        const r = await hub.filesPut(sid, dir, paths, ({ name, number, count, bytes, size }) => {
+          label.textContent = count > 1 ? `${number} of ${count} · ${name}` : name;
+          bar.setAttribute('aria-label', 'Uploading ' + name);
+          const percent = size ? Math.min(100, Math.floor(bytes / size * 100)) : 0;
+          bar.value = percent;
+          detail.textContent = bytes >= size ? `Finishing · ${fmtSize(bytes)}` : `${percent}% · ${fmtSize(bytes)} / ${fmtSize(size)}`;
+        });
+        if (!dead && ok(r)) toast(`Uploaded ${r.count} file${r.count === 1 ? '' : 's'}`);
+      } catch (err) {
+        if (!dead) toast(String(err), true);
+      } finally {
+        row.remove();
+        if (!dead && b.dir === dir && !el.classList.contains('busy')) b.load(dir);
+      }
+    });
   }
   async function download(item) {
     toast(`Downloading ${item.name}…`);

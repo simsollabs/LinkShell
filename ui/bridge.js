@@ -67,7 +67,12 @@
     filesOpen: c => call('files_open', { c }),
     filesList: (id, dir) => call('files_list', { id, dir: dir || null }),
     filesGet: (id, remote, name) => call('files_get', { id, remote, name }),
-    filesPut: (id, dir, paths) => call('files_put', { id, dir, paths: paths || null }),
+    filesPick: () => call('files_pick'),
+    filesPut: (id, dir, paths, onProgress) => {
+      const channel = new T.core.Channel();
+      channel.onmessage = onProgress;
+      return call('files_put', { id, dir, paths, onProgress: channel });
+    },
     filesMkdir: (id, dir, name) => call('files_mkdir', { id, dir, name }),
     filesRm: (id, path, isDir) => call('files_rm', { id, path, isDir: !!isDir }),
     filesMv: (id, path, newName) => call('files_mv', { id, path, newName }),

@@ -3950,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "linkshell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "arboard",
@@ -3960,6 +3960,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "futures-util",
+ "http-body-util",
  "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
@@ -3990,6 +3991,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

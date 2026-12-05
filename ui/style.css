@@ -235,6 +235,11 @@ webview, .wvhost { flex:1; width:100%; height:100%; min-width:0; background:#fff
 .fb-head:hover { background:none; }
 .fb-head span:not(:first-child) { text-align:right; }
 .fb-status { flex:none; padding:5px 16px; font-size:11.5px; color:var(--mute); border-top:var(--bw) solid var(--line); background:var(--panel); }
+.fb-uploads { flex:none; max-height:35%; overflow:auto; }
+.fb-upload { display:grid; gap:4px; padding:7px 12px; border-top:var(--bw) solid var(--line); background:var(--panel); }
+.fb-upload-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fb-upload progress { width:100%; height:8px; accent-color:var(--accent); }
+.fb-upload small { color:var(--mute); font-variant-numeric:tabular-nums; }
 /* tab is being logged to a file */
 .tab .rec { flex:none; font-size:9.5px; font-weight:800; letter-spacing:.4px; color:#fff; background:#e5484d; border-radius:4px; padding:1px 4px; }
 

@@ -9,6 +9,7 @@ use aws_sdk_s3::{
     Client,
 };
 use serde_json::{json, Value};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use http_body_util::BodyExt;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tokio::io::AsyncWriteExt;
@@ -29,29 +30,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source");
         tokio::fs::write(&path, b"firstsecond").await.unwrap();
-        let sent = Arc::new(AtomicU64::new(5));
+        let sent = Arc::new(AtomicU64::new(0));
+        let first = upload_body(path.to_str().unwrap(), 0, 5, sent.clone()).await.unwrap();
         let body = upload_body(path.to_str().unwrap(), 5, 6, sent.clone()).await.unwrap();
         assert_eq!(body.size_hint(), (6, Some(6)));
         let body = body.into_inner();
         let retry = body.try_clone().unwrap();
         for request in [ByteStream::new(body), ByteStream::new(retry)] {
             assert_eq!(&request.collect().await.unwrap().into_bytes()[..], b"second");
-            assert_eq!(sent.load(Ordering::Relaxed), 11);
+            assert_eq!(sent.load(Ordering::Relaxed), 6);
         }
+        assert_eq!(&first.collect().await.unwrap().into_bytes()[..], b"first");
+        assert_eq!(sent.load(Ordering::Relaxed), 11);
     }
 }
 
 async fn upload_body(path: &str, offset: u64, len: u64, sent: Arc<AtomicU64>) -> Result<ByteStream, String> {
     let stream = ByteStream::read_from().path(path).offset(offset).length(Length::Exact(len))
         .buffer_size(256 * 1024).build().await.map_err(|e| e.to_string())?;
+    let part_bytes = Arc::new(AtomicU64::new(0));
     Ok(stream.map(move |body| {
         let sent = sent.clone();
-        let mut position = offset;
+        let part_bytes = part_bytes.clone();
+        let mut position = 0;
         SdkBody::from_body_1_x(body.inspect_frame(move |frame| {
             if let Some(data) = frame.data_ref() {
                 position += data.len() as u64;
                 // Replaying a request must not count its bytes twice.
-                sent.fetch_max(position, Ordering::Relaxed);
+                let previous = part_bytes.fetch_max(position, Ordering::Relaxed);
+                sent.fetch_add(position.saturating_sub(previous), Ordering::Relaxed);
             }
         }))
     }))
@@ -140,19 +147,35 @@ impl S3 {
         let id = upload.upload_id().ok_or("S3 returned no multipart upload ID")?;
         let result = async {
             let mut parts = Vec::new();
-            let mut offset = 0;
-            while offset < size {
+            let send_part = |index: u64| {
+                let offset = index * part_size;
                 let len = part_size.min(size - offset);
-                let number = parts.len() as i32 + 1;
-                let body = upload_body(local, offset, len, sent.clone()).await?;
-                let part = self.client.upload_part().bucket(&bucket).key(&key).upload_id(id)
-                    .part_number(number).checksum_algorithm(ChecksumAlgorithm::Crc32)
-                    .content_length(len as i64).body(body).send().await.map_err(ae)?;
-                let etag = part.e_tag().ok_or("S3 returned no part ETag")?;
-                parts.push(CompletedPart::builder().part_number(number).e_tag(etag)
-                    .set_checksum_crc32(part.checksum_crc32.clone()).build());
-                offset += len;
+                let number = index as i32 + 1;
+                let request = self.client.upload_part().bucket(&bucket).key(&key).upload_id(id)
+                    .part_number(number).checksum_algorithm(ChecksumAlgorithm::Crc32).content_length(len as i64);
+                let sent = sent.clone();
+                async move {
+                    let body = upload_body(local, offset, len, sent).await?;
+                    let part = request.body(body).send().await.map_err(ae)?;
+                    let etag = part.e_tag().ok_or("S3 returned no part ETag")?;
+                    Ok::<_, String>(CompletedPart::builder().part_number(number).e_tag(etag)
+                        .set_checksum_crc32(part.checksum_crc32).build())
+                }
+            };
+            let mut remaining = 0..size.div_ceil(part_size);
+            let mut active: FuturesUnordered<_> = remaining.by_ref().take(4).map(&send_part).collect();
+            while let Some(result) = active.next().await {
+                match result {
+                    Ok(part) => parts.push(part),
+                    Err(e) => {
+                        // Finish outstanding requests before aborting their multipart upload.
+                        while active.next().await.is_some() {}
+                        return Err(e);
+                    }
+                }
+                if let Some(index) = remaining.next() { active.push(send_part(index)); }
             }
+            parts.sort_unstable_by_key(|part| part.part_number());
             self.client.complete_multipart_upload().bucket(&bucket).key(&key).upload_id(id)
                 .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
                 .send().await.map(|_| ()).map_err(ae)

@@ -857,7 +857,7 @@ function addTab(t) {
 }
 function closeTab(t) {
   t.browser?.disable('Folder closed.');
-  t.sideBrowser?.disable('Folder closed.');
+  closeSideFiles(t);
   if (t.sid) hub.close(t.sid);
   try { t.rfb?.disconnect(); } catch {}
   if (t.vid) hub.vncClose(t.vid);
@@ -880,7 +880,8 @@ function markDead(t, note) {
   saveHist(t);
   if (t.term && note) t.term.write(`\r\n\x1b[33m[${note}]\x1b[0m\r\n`);
   if (t.kind === 'files') t.browser?.disable('The connection closed. Use Reconnect to open it again.');
-  if (t.sideBrowser) { t.sideBrowser.disable('The connection closed.'); t.sideBrowser = null; if (t === active && panelName === 'files') renderFiles(); }
+  closeSideFiles(t);
+  if (t === active && panelName === 'files') renderFiles();
   renderTabs(); updateActions();
 }
 
@@ -890,6 +891,13 @@ hub.onData((sid, d) => {
   if (t) { t.term?.write(d); t.histDirty = true; if (t !== active && !t.unread && t.state === 'live') { t.unread = true; renderTabs(); } } else (pending[sid] ??= []).push(d);
 });
 hub.onExit(sid => {
+  const owner = tabs.find(x => x.sideBrowser?.sid === sid);
+  if (owner) {
+    closeSideFiles(owner);
+    owner.sideError = 'The file connection closed.';
+    if (active === owner && panelName === 'files') renderFiles();
+    return;
+  }
   const t = tabs.find(x => x.sid === sid);
   if (t) markDead(t, ['shell', 'wsl'].includes(t.conn?.type) ? 'Process exited. Press Enter to start it again.' : 'Session closed. Press Enter to reconnect.');
 });
@@ -1079,7 +1087,10 @@ async function startTerm(t, run) {
   (pending[r.id] || []).forEach(d => t.term.write(d)); delete pending[r.id];
   hub.resize(r.id, t.term.cols, t.term.rows);
   renderTabs(); updateActions();
-  if (t === active) t.term.focus();
+  if (t === active) {
+    t.term.focus();
+    if (panelName === 'files') renderFiles();
+  }
 }
 async function restartTerm(t) {
   if (t.state !== 'dead' || t.restarting) return;
@@ -1456,7 +1467,7 @@ async function openWebVia(c) {
 
 // ---------- remote files ----------
 // One file browser per files session. The side panel shows a compact one for the active SSH tab
-// (SFTP over the same connection); SFTP, FTP and S3 connections open a full one in their own tab.
+// (a separate SFTP connection); SFTP, FTP and S3 connections open a full one in their own tab.
 const fmtDate = ms => {
   if (!ms) return '';
   const d = new Date(ms);
@@ -1498,6 +1509,7 @@ function fileBrowser(sid, { compact = false, term = null } = {}) {
       catch (err) { return toast(String(err), true); }
       finally { picking = false; }
     }
+    if (!dead && term && active === term && panelName === 'files') term.term.focus();
     if (dead || !paths?.length) return;
     const filename = paths[0].split(/[\\/]/).pop();
     const label = h('span', { class: 'fb-upload-name' }, filename);
@@ -1509,14 +1521,15 @@ function fileBrowser(sid, { compact = false, term = null } = {}) {
       if (dead) { row.remove(); return; }
       detail.textContent = 'Preparing upload…';
       try {
-        const r = await hub.filesPut(sid, dir, paths, ({ name, number, count, bytes, size }) => {
+        const r = await hub.filesPut(sid, dir, paths, ({ name, number, count, bytes, size, bytesPerSecond }) => {
           label.textContent = count > 1 ? `${number} of ${count} · ${name}` : name;
           bar.setAttribute('aria-label', 'Uploading ' + name);
           const percent = size ? Math.min(100, Math.floor(bytes / size * 100)) : 0;
           bar.value = percent;
-          detail.textContent = bytes >= size ? `Finishing · ${fmtSize(bytes)}` : `${percent}% · ${fmtSize(bytes)} / ${fmtSize(size)}`;
+          const progress = bytes >= size ? `Finishing · ${fmtSize(bytes)}` : `${percent}% · ${fmtSize(bytes)} / ${fmtSize(size)}`;
+          detail.textContent = `${progress} · ${fmtSize(bytesPerSecond)}/s`;
         });
-        if (!dead && ok(r)) toast(`Uploaded ${r.count} file${r.count === 1 ? '' : 's'}`);
+        if (!dead && ok(r)) toast(`Uploaded ${r.count} file${r.count === 1 ? '' : 's'} · ${fmtSize(r.bytesPerSecond)}/s average`);
       } catch (err) {
         if (!dead) toast(String(err), true);
       } finally {
@@ -1623,6 +1636,40 @@ function fileBrowser(sid, { compact = false, term = null } = {}) {
 }
 
 // Side panel: the files of the active SSH tab.
+function closeSideFiles(t) {
+  clearTimeout(t.followTimer);
+  if (t.sideBrowser) {
+    t.sideBrowser.disable('Folder closed.');
+    hub.close(t.sideBrowser.sid);
+  }
+  t.sideBrowser = null;
+  t.sideOpening = null;
+  t.sideError = '';
+}
+
+async function openSideFiles(t) {
+  const shell = t.sid;
+  t.sideOpening = shell;
+  try {
+    const r = await hub.filesOpen({ ...t.run, type: 'sftp' });
+    if (t.sideOpening !== shell || !tabs.includes(t)) {
+      if (r.id) hub.close(r.id);
+      return;
+    }
+    if (r.error) throw new Error(r.error);
+    const b = t.sideBrowser = fileBrowser(r.id, { compact: true, term: t });
+    const cwd = data.settings.followFolder ? await hub.sshCwd(shell).catch(() => null) : null;
+    if (t.sideBrowser === b) b.load(cwd || r.home);
+  } catch (err) {
+    if (t.sideOpening === shell) t.sideError = err.message || String(err);
+  } finally {
+    if (t.sideOpening === shell) {
+      t.sideOpening = null;
+      if (active === t && panelName === 'files') renderFiles();
+    }
+  }
+}
+
 function renderFiles() {
   const el = $('#p-files'), t = active;
   if (t?.kind === 'files') {
@@ -1636,9 +1683,13 @@ function renderFiles() {
     return;
   }
   if (!t.sideBrowser) {
-    const b = t.sideBrowser = fileBrowser(t.sid, { compact: true, term: t });
-    (data.settings.followFolder ? hub.sshCwd(t.sid) : Promise.resolve(null)).then(p => b.load(p || ''));
-  } else followTerm(t, true);
+    if (!t.sideOpening && !t.sideError) openSideFiles(t);
+    el.replaceChildren(h('div', { class: 'p-title' }, 'Remote files'),
+      h('div', { class: 'hint' }, t.sideError || 'Connecting to files…',
+        t.sideError ? h('button', { onclick: () => { t.sideError = ''; renderFiles(); } }, 'Retry') : null));
+    return;
+  }
+  followTerm(t, true);
   if (!el.contains(t.sideBrowser.el)) el.replaceChildren(h('div', { class: 'p-title' }, 'Remote files', h('small', {}, t.title)), t.sideBrowser.el);
 }
 // Moves the side panel to the shell's current folder (after Enter is pressed in the terminal).

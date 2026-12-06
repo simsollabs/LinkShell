@@ -1,9 +1,9 @@
 // File browser backends (SFTP, FTP/FTPS, S3, local) behind one interface, and "edit remote file
 // with a local program". The UI talks to this through files_* commands.
 use crate::{ssh::Conn, state::*};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use serde_json::{json, Value};
-use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, SystemTime}};
+use std::{collections::VecDeque, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
 use suppaftp::AsyncNativeTlsFtpStream as Ftp;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -13,17 +13,36 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 fn es<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 fn out(r: Result<Value, String>) -> Value { r.unwrap_or_else(|e| json!({ "error": e })) }
 
+fn sftp_config() -> SftpConfig {
+    // Keep the pipe full while previous writes await acknowledgment. The server's
+    // negotiated packet limit still applies to each individual write.
+    SftpConfig { max_concurrent_writes: 32, ..Default::default() }
+}
+
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    if elapsed.is_zero() { 0 } else { (bytes as f64 / elapsed.as_secs_f64()).round() as u64 }
+}
+
+const UPLOAD_BUFFER: usize = 1024 * 1024;
+const SFTP_WRITE_SIZE: usize = 128 * 1024;
+
 async fn copy_upload(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     sent: &AtomicU64,
+    write_size: usize,
 ) -> Result<(), String> {
-    let mut buffer = vec![0; 256 * 1024];
+    let mut buffer = vec![0; UPLOAD_BUFFER];
     loop {
         let n = reader.read(&mut buffer).await.map_err(es)?;
         if n == 0 { return Ok(()); }
-        writer.write_all(&buffer[..n]).await.map_err(es)?;
-        sent.fetch_add(n as u64, Ordering::Relaxed);
+        let mut chunk = &buffer[..n];
+        while !chunk.is_empty() {
+            let written = writer.write(&chunk[..chunk.len().min(write_size)]).await.map_err(es)?;
+            if written == 0 { return Err("Upload stream stopped accepting data".into()); }
+            sent.fetch_add(written as u64, Ordering::Relaxed);
+            chunk = &chunk[written..];
+        }
     }
 }
 
@@ -69,7 +88,7 @@ impl FileOps {
     pub async fn sftp(conn: Arc<Conn>, owns: bool) -> Result<Self, String> {
         let ch = conn.h.read().await.channel_open_session().await.map_err(es)?;
         ch.request_subsystem(true, "sftp").await.map_err(es)?;
-        let sf = SftpSession::new(ch.into_stream()).await.map_err(es)?;
+        let sf = SftpSession::new_with_config(ch.into_stream(), sftp_config()).await.map_err(es)?;
         Ok(Self { be: Be::Sftp(sf), conn: Some(conn), owns })
     }
 
@@ -188,13 +207,13 @@ impl FileOps {
         match &self.be {
             Be::Sftp(sf) => {
                 let mut w = sf.create(remote).await.map_err(es)?;
-                copy_upload(&mut input, &mut w, &sent).await?;
+                copy_upload(&mut input, &mut w, &sent, SFTP_WRITE_SIZE).await?;
                 w.shutdown().await.map_err(es)
             }
             Be::Ftp(f) => {
                 let mut ftp = f.lock().await;
                 let mut w = ftp.put_with_stream(remote).await.map_err(es)?.compat_write();
-                let copied = copy_upload(&mut input, &mut w, &sent).await;
+                let copied = copy_upload(&mut input, &mut w, &sent, UPLOAD_BUFFER).await;
                 let finished = ftp.finalize_put_stream(w.into_inner()).await.map_err(es);
                 copied.and(finished)
             }
@@ -206,7 +225,7 @@ impl FileOps {
                 let temp = blocking(move || tempfile::NamedTempFile::new_in(dir)).await?.map_err(es)?;
                 let (file, path) = temp.into_parts();
                 let mut w = tokio::fs::File::from_std(file);
-                copy_upload(&mut input, &mut w, &sent).await?;
+                copy_upload(&mut input, &mut w, &sent, UPLOAD_BUFFER).await?;
                 w.flush().await.map_err(es)?;
                 w.set_permissions(input.metadata().await.map_err(es)?.permissions()).await.map_err(es)?;
                 drop(w);
@@ -356,31 +375,38 @@ pub async fn files_put(st: State<'_, AppState>, id: String, dir: String, paths: 
         }
         let count = files.len();
         if count == 0 { return Err("Select one or more files to upload.".into()); }
+        let started = Instant::now();
+        let mut total_bytes = 0;
         for (index, (path, size)) in files.into_iter().enumerate() {
             let name = Path::new(&path).file_name().ok_or("Missing file name")?.to_string_lossy();
             let remote = ops.join(&dir, &name);
             let sent = Arc::new(AtomicU64::new(0));
-            let report = |bytes| {
-                let _ = on_progress.send(json!({ "name": name, "number": index + 1, "count": count, "bytes": bytes, "size": size }));
+            let report = |bytes, rate| {
+                let _ = on_progress.send(json!({ "name": name, "number": index + 1, "count": count, "bytes": bytes, "size": size, "bytesPerSecond": rate }));
             };
-            report(0);
+            report(0, 0);
             let transfer = ops.put(&path, &remote, sent.clone());
             tokio::pin!(transfer);
-            let mut last = 0;
+            let mut samples = VecDeque::from([(Instant::now(), 0)]);
             loop {
                 tokio::select! {
                     result = &mut transfer => {
                         result.map_err(|e| format!("{name}: {e}"))?;
+                        total_bytes += sent.load(Ordering::Relaxed);
                         break;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        let now = Instant::now();
                         let bytes = sent.load(Ordering::Relaxed);
-                        if bytes != last { report(bytes); last = bytes; }
+                        let (then, previous) = samples[0];
+                        report(bytes, bytes_per_second(bytes - previous, now.duration_since(then)));
+                        if samples.len() == 4 { samples.pop_front(); }
+                        samples.push_back((now, bytes));
                     }
                 }
             }
         }
-        Ok(json!({ "count": count }))
+        Ok(json!({ "count": count, "bytesPerSecond": bytes_per_second(total_bytes, started.elapsed()) }))
     }.await))
 }
 
@@ -492,7 +518,7 @@ mod tests {
         let reader = std::fs::File::from(Pipe::from(server.stdout.take().unwrap()));
         let writer = std::fs::File::from(Pipe::from(server.stdin.take().unwrap()));
         let stream = tokio::io::join(tokio::fs::File::from_std(reader), tokio::fs::File::from_std(writer));
-        let sf = SftpSession::new(stream).await.unwrap();
+        let sf = SftpSession::new_with_config(stream, sftp_config()).await.unwrap();
         let ops = FileOps { be: Be::Sftp(sf), conn: None, owns: false };
         let sent = Arc::new(AtomicU64::new(0));
         let transfer = ops.put(path.to_str().unwrap(), "uploaded", sent.clone());

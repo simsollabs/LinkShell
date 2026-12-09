@@ -148,8 +148,10 @@ function setupUI() {
   );
   const tb = (id, icon, title, fn, text, cls = '', menu = false) => h('button', { class: 'tb ' + cls, id, title, onclick: fn },
     ico(icon, 17), text ? h('span', {}, text) : null, menu ? h('span', { class: 'chev' }, ico('chevdown', 13)) : null);
+  $('#toolbar-new').replaceChildren(
+    tb('aNew', 'plus', 'New connection', () => editConn(), 'New', 'cta')
+  );
   $('#tools').replaceChildren(
-    tb('aNew', 'plus', 'New connection', () => editConn(), 'New', 'cta'),
     tb('aLocal', 'terminal', 'Open a local terminal or WSL', localMenu, 'Terminal', '', true),
     tb('aWeb', 'globe', 'Open a web page in a tab (Ctrl+T in a web tab)', () => openWeb('', null, 'New tab'), 'Web'),
     h('span', { class: 'tbsep' }),

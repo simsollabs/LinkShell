@@ -11,7 +11,10 @@
   <div id="app">
     <header id="toolbar">
       <div class="brand" data-tauri-drag-region><img class="logo" src="logo.svg" alt="" data-tauri-drag-region><b id="brand" data-tauri-drag-region>LinkShell</b></div>
-      <button id="quick" class="cmdk" type="button"></button>
+      <div id="toolbar-center" data-tauri-drag-region>
+        <button id="quick" class="cmdk" type="button"></button>
+        <div id="toolbar-new"></div>
+      </div>
       <nav id="tools"></nav>
       <div id="toolbar-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div id="window-controls" aria-label="Window controls">

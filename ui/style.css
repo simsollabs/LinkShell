@@ -658,3 +658,28 @@ body.resizing-sidebar { cursor:col-resize; user-select:none; }
 .note-editor { flex:1; min-height:0; resize:none; margin:0 8px; padding:10px; font:13px/1.6 var(--mono); background:var(--bg); color:var(--text); }
 .note-status { padding:8px; color:var(--mute); }
 .site-login { display:flex; flex-direction:column; gap:12px; padding:18px; min-width:320px; }
+
+/* Center the launcher and New in the available space; keep tools by window controls. */
+#toolbar-center { flex:1 1 0; min-width:0; align-self:stretch; display:flex; align-items:center; justify-content:center; gap:10px; }
+#toolbar-new { display:flex; flex:none; align-items:center; }
+#toolbar-new .cta { margin-right:0; }
+#toolbar #quick.cmdk { flex:0 1 250px; min-width:0; max-width:250px; }
+#toolbar #quick .ico, #toolbar #quick kbd { flex:none; }
+#toolbar-drag { flex:0 0 8px; min-width:8px; }
+#tools { margin-left:0; }
+@media (max-width: 900px) {
+  #toolbar .brand { width:auto; }
+  #toolbar-center { gap:6px; }
+  #toolbar { gap:6px; }
+  #toolbar #quick kbd { display:none; }
+  #tools .tb { padding:0 5px; }
+}
+@media (max-width: 650px) {
+  #toolbar #brand { display:none; }
+  #toolbar-new .cta > span:not(.ico) { display:none; }
+  #toolbar #quick .cmdk-t { display:none; }
+  #toolbar #quick.cmdk { flex:0 0 30px; padding:0; justify-content:center; }
+  #toolbar-center { min-width:66px; }
+  #toolbar .win-btn { width:28px; }
+  #tools .tbsep { margin:0 1px; }
+}

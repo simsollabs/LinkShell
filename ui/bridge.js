@@ -10,6 +10,8 @@
   window.hub = {
     info: () => call('app_info'),
     load: () => call('store_load'),
+    webActualUrl: id => call('web_url', { id }),
+    siteLogin: (action, origin, scope, username, password) => call('site_login', { action, origin, scope, username, password }),
     save: data => call('store_save', { data }),
     exportData: data => call('store_export', { data }),
     connectionExport: (data, format, pretty, master) => call('connection_export', { data, format, pretty, master: master || null }),
@@ -220,7 +222,7 @@
     const m = document.getElementById('menu');
     const side = document.getElementById('panel');
     const peeking = document.body.classList.contains('side-mini') && side && (side.classList.contains('peek') || side.matches(':hover'));
-    return !!document.querySelector('dialog[open]') || !!(m && !m.hidden) || !!peeking || !!document.querySelector('#dlpanel.open');
+    return !!document.querySelector('dialog[open], #palette') || document.body.classList.contains('resizing-sidebar') || !!(m && !m.hidden) || !!peeking || !!document.querySelector('#dlpanel.open');
   };
   setInterval(() => { for (const w of webs.values()) w._sync(); }, 100);
 

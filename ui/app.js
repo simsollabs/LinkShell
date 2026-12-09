@@ -141,6 +141,7 @@ function setupUI() {
   $('#rail').replaceChildren(
     railBtn('sessions', 'list', 'Connections'), railBtn('files', 'folder', 'Remote files'),
     railBtn('snip', 'snippet', 'Snippets'), railBtn('tunnels', 'tunnel', 'Tunnels'),
+    railBtn('notes', 'file', 'Notepad'),
     h('div', { class: 'grow' }),
     h('button', { class: 'ib', title: 'Tools: key generator, port scanner', onclick: openTools }, ico('tools', 20)),
     h('button', { class: 'ib', title: 'Settings', onclick: () => openSettings() }, ico('sliders', 20))
@@ -185,6 +186,7 @@ function setupUI() {
   $('#newBtn').onclick = addMenu;
   $('#sideToggle').onclick = toggleSide;
   initPeek();
+  initPanelResize();
   $('#tree').addEventListener('contextmenu', e => {
     if (e.target.closest('.item, .folder, .selbar')) return;
     ctx(e, [{ label: 'New folder…', fn: () => newFolder() }, { label: 'New connection…', icon: 'plus', fn: () => editConn() }]);
@@ -277,10 +279,11 @@ function switchPanel(name) {
   panelName = name;
   document.body.dataset.panel = name; fitAll();
   $('#rail').querySelectorAll('[data-panel]').forEach(b => b.classList.toggle('on', b.dataset.panel === name));
-  for (const [k, id] of Object.entries({ sessions: 'p-sessions', files: 'p-files', snip: 'p-snip', tunnels: 'p-tunnels' })) $('#' + id).hidden = k !== name;
+  for (const [k, id] of Object.entries({ sessions: 'p-sessions', files: 'p-files', snip: 'p-snip', tunnels: 'p-tunnels', notes: 'p-notes' })) $('#' + id).hidden = k !== name;
   if (name === 'files') renderFiles();
   if (name === 'snip') renderSnippets();
   if (name === 'tunnels') renderTunnels();
+  if (name === 'notes') renderNotes();
 }
 
 // ---------- home ----------
@@ -1310,6 +1313,7 @@ function openWeb(url, conn, title, via = null) {
     el: h('div', { class: 'pane web', style: `--c:${col}` },
       h('div', { class: 'phead' }, h('i'), phTitle),
       h('div', { class: 'webbar' }, back, fwd, reload, viaChip, inp, zoomLbl,
+        h('button', { class: 'ib', title: 'Website logins', onclick: () => openSiteLogins(wv, via, conn) }, ico('key', 16)),
         h('button', { class: 'ib', title: via ? `Open in system browser (not through ${via.label})` : 'Open in system browser', onclick: safe(() => hub.openExternal(wv.getURL())) }, ico('external', 16)), prog),
       h('div', { class: 'wbody' }, wv, err, fbox)) };
 
@@ -1450,7 +1454,7 @@ async function openShellBrowser(t = active, url) {
 // one is open, otherwise opens a connection just for browsing (closed with its last tab).
 async function openWebVia(c) {
   const g = data.connections.find(x => x.id === c.viaId);
-  if (!g) { toast(`The SSH connection ${c.name} used is gone, so it opens directly.`, true); return openWeb(c.url, c, c.name); }
+  if (!g) { toast(`The SSH connection ${c.name} used is gone. Direct browsing blocked.`, true); return; }
   const live = tabs.find(t => t.kind === 'term' && t.conn === g && t.sid);
   if (live) return openShellBrowser(live, c.url).then(t => { if (t) { t.conn = c; t.title = c.name; renderTabs(); } });
   const partition = 'via-' + g.id;
@@ -2520,3 +2524,72 @@ const inc_settings = i => i.settings && typeof i.settings === 'object' && !Array
   renderTabs();
   updateActions();
 })();
+
+
+// Independent, local notepad. Notes are not part of connection exports.
+const NOTES_KEY = 'linkshell.notes.v1';
+let noteState;
+function getNotes() {
+  if (!noteState) {
+    try { noteState = JSON.parse(localStorage.getItem(NOTES_KEY)); } catch {}
+    if (!noteState || !Array.isArray(noteState.sheets)) noteState = { sheets: [], active: null };
+  }
+  return noteState;
+}
+function saveNotes() {
+  try { localStorage.setItem(NOTES_KEY, JSON.stringify(getNotes())); return true; }
+  catch (e) { toast('Could not save notes: ' + e.message, true); return false; }
+}
+function renderNotes() {
+  const n = getNotes(), p = $('#p-notes');
+  const sheet = n.sheets.find(x => x.id === n.active) || n.sheets[0];
+  const select = x => { n.active = x.id; saveNotes(); renderNotes(); };
+  const add = () => { const x = { id: uid(), title: 'Note ' + (n.sheets.length + 1), text: '' }; n.sheets.push(x); select(x); };
+  const all = e => ctx(e, n.sheets.length ? n.sheets.map(x => ({ label: x.title, hint: x === sheet ? 'Current' : '', fn: () => select(x) })) : [{ label: 'New sheet', fn: add }], e.currentTarget);
+  const tabs = h('div', { class: 'note-tabs' }, n.sheets.map(x => h('button', { class: 'sm' + (x === sheet ? ' on' : ''), title: x.title, onclick: () => select(x) }, x.title)));
+  const head = h('div', { class: 'notes-head' }, h('b', {}, 'Notepad'), h('span', { class: 'grow' }), h('button', { class: 'ib', title: 'All sheets', onclick: all }, ico('list', 16)), h('button', { class: 'ib', title: 'New sheet', onclick: add }, ico('plus', 16)));
+  if (!sheet) { p.replaceChildren(head, h('div', { class: 'hint' }, 'Create a sheet to start taking notes.'), h('button', { class: 'sm', onclick: add }, 'New sheet')); return; }
+  const status = h('small', { class: 'note-status' }, 'Saved locally');
+  const changed = () => { status.textContent = saveNotes() ? 'Saved locally' : 'Not saved'; };
+  const title = h('input', { value: sheet.title, 'aria-label': 'Sheet name', onchange: e => { sheet.title = e.target.value.trim() || 'Untitled'; changed(); renderNotes(); } });
+  const editor = h('textarea', { class: 'note-editor', value: sheet.text, placeholder: 'Type your notes…', 'aria-label': 'Note text', oninput: e => { sheet.text = e.target.value; changed(); } });
+  const remove = async () => { if (!await confirmBox('Delete sheet', 'Delete “' + sheet.title + '”?')) return; n.sheets = n.sheets.filter(x => x !== sheet); n.active = n.sheets[0]?.id || null; saveNotes(); renderNotes(); };
+  p.replaceChildren(head, tabs, h('div', { class: 'notes-head' }, title, h('button', { class: 'ib', title: 'Delete sheet', onclick: remove }, ico('trash', 16))), editor, status);
+}
+function initPanelResize() {
+  const handle = $('#panel-resize'), panel = $('#panel');
+  const clamp = v => Math.max(180, Math.min(v, Math.max(180, Math.min(720, window.innerWidth - 330))));
+  const set = v => { const width = clamp(v); document.documentElement.style.setProperty('--sidebar-width', width + 'px'); fitAll(); return width; };
+  try { set(Number(localStorage.getItem('linkshell.sidebarWidth')) || 288); } catch { set(288); }
+  const save = w => { try { localStorage.setItem('linkshell.sidebarWidth', String(w)); } catch {} };
+  handle.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); handle.setPointerCapture(e.pointerId); document.body.classList.add('resizing-sidebar');
+  });
+  handle.addEventListener('pointermove', e => { if (handle.hasPointerCapture(e.pointerId)) set(e.clientX - panel.getBoundingClientRect().left); });
+  const end = () => { document.body.classList.remove('resizing-sidebar'); save(panel.getBoundingClientRect().width); fitAll(); };
+  handle.addEventListener('lostpointercapture', end);
+  handle.addEventListener('keydown', e => { if (!['ArrowLeft','ArrowRight'].includes(e.key)) return; e.preventDefault(); save(set(panel.getBoundingClientRect().width + (e.key === 'ArrowRight' ? 20 : -20))); });
+  handle.addEventListener('dblclick', () => save(set(288)));
+}
+
+// Explicit, origin-scoped website login storage. No page scripts or form capture.
+async function openSiteLogins(wv, via, conn) {
+  let origin;
+  try { const u = new URL(await hub.webActualUrl(wv.getWebContentsId())); if (!['http:', 'https:'].includes(u.protocol)) throw Error(); origin = u.origin; }
+  catch { return toast('Open a website before using its login store.', true); }
+  const scope = via ? 'ssh:' + (via.partition.startsWith('via-') ? via.partition.slice(4) : (via.save?.id || via.term?.conn?.id || via.partition)) : 'direct';
+  const user = h('input', { placeholder: 'Username', autocomplete: 'off' });
+  const pass = h('input', { type: 'password', placeholder: 'Password', autocomplete: 'off' });
+  const msg = h('small', { class: 'note' }, 'Manually save or retrieve a login. Nothing is captured from the page.');
+  const run = async (action) => {
+    try {
+      const r = await hub.siteLogin(action, origin, scope, user.value, pass.value);
+      if (action === 'load') { user.value = r.username; pass.value = r.password; msg.textContent = 'Login retrieved. Use it only on the intended website.'; }
+      else { pass.value = ''; if (action === 'delete') user.value = ''; msg.textContent = action === 'save' ? 'Saved in OS credential store.' : 'Login removed.'; }
+    } catch (e) { msg.textContent = String(e); }
+  };
+  const d = openDlg(h('div', { class: 'site-login' }, h('h3', {}, 'Website login'), h('div', {}, origin), h('small', {}, scope === 'direct' ? 'Direct browser' : 'SSH browser network'), user, pass, msg,
+    h('div', { class: 'notes-head' }, h('button', { onclick: () => run('load') }, 'Load'), h('button', { onclick: () => run('save') }, 'Save'), h('button', { onclick: async () => { if (await confirmBox('Remove login', 'Remove this saved website login?')) run('delete'); } }, 'Delete'), h('button', { onclick: () => d.close() }, 'Close'))));
+  d.addEventListener('close', () => { pass.value = ''; }, { once: true });
+}

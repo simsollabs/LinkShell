@@ -286,3 +286,27 @@ pub fn history_clear(app: AppHandle, key: Option<String>) -> bool {
         None => { let _ = std::fs::remove_dir_all(hist_dir(&app)); true }
     }
 }
+
+
+/// Explicit website login storage: OS keyring only, never plaintext fallback.
+#[tauri::command]
+pub fn site_login(webview: tauri::Webview, action: String, origin: String, scope: String, username: String, password: String) -> Result<Value, String> {
+    if webview.label() != "main" { return Err("Only the main application can access website logins".into()); }
+    let url = tauri::Url::parse(&origin).map_err(|_| "Invalid website origin")?;
+    if !matches!(url.scheme(), "http" | "https") || url.origin().ascii_serialization() != origin || scope.len() > 512 {
+        return Err("Invalid website origin or network scope".into());
+    }
+    let account = serde_json::to_string(&(scope, origin)).map_err(|e| e.to_string())?;
+    let entry = keyring::Entry::new("linkshell-website-logins", &account).map_err(|e| e.to_string())?;
+    match action.as_str() {
+        "save" => {
+            if username.is_empty() || password.is_empty() { return Err("Enter a username and password".into()); }
+            let value = serde_json::to_string(&serde_json::json!({"username": username, "password": password})).map_err(|e| e.to_string())?;
+            entry.set_password(&value).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({}))
+        }
+        "load" => serde_json::from_str(&entry.get_password().map_err(|e| e.to_string())?).map_err(|e| e.to_string()),
+        "delete" => { entry.delete_credential().map_err(|e| e.to_string())?; Ok(serde_json::json!({})) }
+        _ => Err("Unknown login action".into()),
+    }
+}

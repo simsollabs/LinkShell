@@ -42,7 +42,7 @@ fn main() {
             // app, dialogs, storage
             misc::app_info, misc::pick_file, misc::pick_folder, misc::pick_program, misc::shell_open,
             misc::logs_open, misc::logs_show,
-            store::store_load, store::store_save, store::store_export, store::store_import, store::connection_export,
+            store::site_login, store::store_load, store::store_save, store::store_export, store::store_import, store::connection_export,
             store::history_save, store::history_save_sync, store::history_load, store::history_clear,
             backup::backup_dirs, backup::backup_save, backup::backup_open, backup::backup_reveal,
             // sessions

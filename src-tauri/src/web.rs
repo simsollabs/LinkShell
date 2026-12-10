@@ -107,7 +107,30 @@ pub async fn web_create(app: AppHandle, st: State<'_, AppState>, id: String, url
         // its own folder, which also keeps its cookies and logins apart; it is deleted when the tab group closes.
         b = b.proxy_url(format!("socks5://127.0.0.1:{port}").parse().map_err(es)?).data_directory(partition_dir(partition.as_deref().unwrap_or("via")));
     }
-    window.add_child(b, LogicalPosition::new(x, y), LogicalSize::new(w.max(1.0), h.max(1.0))).map_err(es)?;
+    // Keep the ordinary browser profile separate from the trusted app UI.
+    #[cfg(target_os = "windows")]
+    if partition.is_none() {
+        b = b.data_directory(app.path().app_local_data_dir().map_err(es)?.join("browser-profile"));
+    }
+    let _wv = window.add_child(b, LogicalPosition::new(x, y), LogicalSize::new(w.max(1.0), h.max(1.0))).map_err(es)?;
+    // Use the browser engine's consent prompt and origin-scoped password manager.
+    // Never read website password fields or pass their values through app IPC.
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+        use windows_core::Interface;
+        let _ = _wv.with_webview(|platform| unsafe {
+            let result = (|| -> windows_core::Result<()> {
+                let core = platform.controller().CoreWebView2()?;
+                let settings = core.Settings()?.cast::<ICoreWebView2Settings4>()?;
+                settings.SetIsPasswordAutosaveEnabled(true)?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                eprintln!("LinkShell: native browser password saving unavailable: {err}");
+            }
+        });
+    }
     Ok(json!({}))
 }
 

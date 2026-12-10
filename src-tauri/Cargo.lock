@@ -3995,6 +3995,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

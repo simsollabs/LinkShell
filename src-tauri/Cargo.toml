@@ -65,6 +65,11 @@ chrono = "0.4"
 dirs = "5"
 open = "5"
 
+# Native Windows browser password manager (versions already used by Tauri).
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+
 # Small binary: this is the whole point of leaving Electron.
 [profile.release]
 opt-level = "s"
